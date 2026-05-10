@@ -1,19 +1,3 @@
-# chemff/dataset.py
-#
-# BLUEPRINT — Unified dataset for ChemFF (Chemprop + Morgan) pipeline
-# ====================================================================
-# Purpose:
-#   Load the AGILE CSV, provide:
-#     1. MolGraph objects (for the chemprop D-MPNN branch)
-#     2. Morgan fingerprint vectors (for the Morgan branch)
-#     3. Regression targets
-#
-# The two branches have fundamentally different input types:
-#   - Chemprop needs a molecular graph (variable structure)
-#   - Morgan needs a fixed-length float tensor
-# This dataset returns both so the combined model can use each.
-# ====================================================================
-
 from __future__ import annotations
 
 import pickle

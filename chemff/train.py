@@ -1,27 +1,3 @@
-# chemff/train.py
-#
-# BLUEPRINT — Training & Evaluation Script for ChemFF
-# =====================================================
-# Purpose:
-#   End-to-end training pipeline for the combined Chemprop + Morgan model.
-#   Mirrors the structure of LANTERN's pipeline/ directory but is self-contained
-#   within the chemff/ folder.
-#
-# Steps:
-#   1. Load config (config.yaml)
-#   2. Load data (AGILE.csv)
-#   3. Pre-generate / load Morgan fingerprints
-#   4. Split train / val / test (reuse LANTERN's saved split indices)
-#   5. Build MoleculeDataset + DataLoader for each split
-#   6. Initialise ConcatFFN model
-#   7. Train with Adam / MSELoss, best-model checkpointing
-#   8. Evaluate on test set: R², RMSE, MAE, Pearson r
-#   9. Save checkpoint
-#
-# Run:
-#   python -m chemff.train --config chemff/config.yaml
-# =====================================================
-
 from __future__ import annotations
 
 import os
@@ -37,6 +13,7 @@ import yaml
 from scipy.stats import pearsonr
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
 from torch.utils.data import DataLoader, Subset
+from torch.amp import autocast, GradScaler
 import pandas as pd
 
 from chemff.model import ConcatFFN
@@ -44,10 +21,10 @@ from chemff.dataset import MoleculeDataset, collate_fn, load_dataset_from_config
 from chemff.chemprop.featurizer import MolecularGraphFeaturizer
 from chemff.morgan.featurizer import MorganFeaturizer
 
-
 # ---------------------------------------------------------------------------
 # Config loading
 # ---------------------------------------------------------------------------
+
 
 def load_config(path: str) -> dict:
     with open(path) as f:
@@ -58,12 +35,9 @@ def load_config(path: str) -> dict:
 # Data loading
 # ---------------------------------------------------------------------------
 
-def prepare_dataloaders(cfg: dict, smiles: List[str], labels: List[float]) -> Dict:
-    """
-    Build train / val / test DataLoaders.
 
-    Reuses the pre-computed split indices from LANTERN's data/splits/ directory.
-    """
+def prepare_dataloaders(cfg: dict, smiles: List[str], labels: List[float]) -> Dict:
+    """Build train / val / test DataLoaders with GPU-optimised settings."""
     split_path = f"data/splits/{cfg['dataset']}/{cfg['split_type']}.npy"
     if not os.path.exists(split_path):
         raise FileNotFoundError(
@@ -86,7 +60,7 @@ def prepare_dataloaders(cfg: dict, smiles: List[str], labels: List[float]) -> Di
         print(f"Loading pre-computed Morgan fingerprints from {fp_path}")
         morgan_fp_dict = MorganFeaturizer.load(fp_path)
     else:
-        print("Computing Morgan fingerprints on the fly (consider pre-computing)...")
+        print("Computing Morgan fingerprints on the fly...")
         morgan_fp_dict = None
 
     # ---- Graph featurizer ----
@@ -102,22 +76,32 @@ def prepare_dataloaders(cfg: dict, smiles: List[str], labels: List[float]) -> Di
     )
 
     batch_size = cfg.get("batch_size", 100)
+    device = cfg.get("device", "cpu")
+
+    # GPU-optimised DataLoader settings
+    use_pin = device.startswith("cuda")
+    num_workers = cfg.get("num_workers", 4 if use_pin else 0)
+
     loaders = {}
     for name, idx in [("train", train_idx), ("val", val_idx), ("test", test_idx)]:
-        subset = Subset(full_dataset, idx.tolist())
+        subset = Subset(full_dataset, list(idx))
         loaders[name] = DataLoader(
             subset,
             batch_size=batch_size,
             shuffle=(name == "train"),
             collate_fn=collate_fn,
+            pin_memory=use_pin,
+            num_workers=num_workers,
+            persistent_workers=(num_workers > 0),
         )
 
     return loaders, (train_idx, val_idx, test_idx)
 
 
 # ---------------------------------------------------------------------------
-# Training loop
+# Training loop — AMP-enabled
 # ---------------------------------------------------------------------------
+
 
 def train_one_epoch(
     model: ConcatFFN,
@@ -125,23 +109,38 @@ def train_one_epoch(
     criterion: nn.Module,
     optimizer: optim.Optimizer,
     device: str,
+    scaler: GradScaler = None,
+    use_amp: bool = False,
 ) -> float:
-    """Run one training epoch. Returns average loss."""
+    """Run one training epoch with optional AMP. Returns average loss."""
     model.train()
     total_loss, n = 0.0, 0
-    for graphs, morgan_fps, labels in loader:
-        morgan_fps = morgan_fps.to(device)
-        labels = labels.to(device)
+    amp_device = "cuda" if device.startswith("cuda") else device
 
-        optimizer.zero_grad()
-        preds = model(graphs, morgan_fps)
-        loss = criterion(preds, labels)
-        loss = torch.clamp(loss, -5e5, 5e5)   # numerical stability (mirrors LANTERN)
-        loss.backward()
-        optimizer.step()
+    for graphs, morgan_fps, labels in loader:
+        morgan_fps = morgan_fps.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+
+        optimizer.zero_grad(set_to_none=True)  # faster than zero_grad()
+
+        with autocast(device_type=amp_device, enabled=use_amp):
+            preds = model(graphs, morgan_fps)
+            loss = criterion(preds, labels)
+
+        if use_amp and scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
 
         total_loss += loss.item() * morgan_fps.size(0)
         n += morgan_fps.size(0)
+
     return total_loss / n
 
 
@@ -150,22 +149,27 @@ def evaluate(
     loader: DataLoader,
     criterion: nn.Module,
     device: str,
+    use_amp: bool = False,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
-    """Run evaluation. Returns (avg_loss, predictions, labels)."""
+    """Run evaluation with optional AMP. Returns (avg_loss, predictions, labels)."""
     model.eval()
     total_loss, n = 0.0, 0
     all_preds, all_labels = [], []
+    amp_device = "cuda" if device.startswith("cuda") else device
+
     with torch.no_grad():
         for graphs, morgan_fps, labels in loader:
-            morgan_fps = morgan_fps.to(device)
-            labels = labels.to(device)
-            preds = model(graphs, morgan_fps)
-            loss = criterion(preds, labels)
-            loss = torch.clamp(loss, -5e5, 5e5)
+            morgan_fps = morgan_fps.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+
+            with autocast(device_type=amp_device, enabled=use_amp):
+                preds = model(graphs, morgan_fps)
+                loss = criterion(preds, labels)
+
             total_loss += loss.item() * morgan_fps.size(0)
             n += morgan_fps.size(0)
-            all_preds.append(preds.cpu().numpy())
-            all_labels.append(labels.cpu().numpy())
+            all_preds.append(preds.float().cpu().numpy())
+            all_labels.append(labels.float().cpu().numpy())
 
     all_preds = np.concatenate(all_preds).squeeze()
     all_labels = np.concatenate(all_labels).squeeze()
@@ -176,8 +180,9 @@ def evaluate(
 # Metrics
 # ---------------------------------------------------------------------------
 
+
 def compute_metrics(preds: np.ndarray, labels: np.ndarray) -> dict:
-    """Compute R², RMSE, MAE, Pearson r — matching LANTERN's metrics."""
+    """Compute R2, RMSE, MAE, Pearson r."""
     r2 = r2_score(labels, preds)
     rmse = np.sqrt(mean_squared_error(labels, preds))
     mae = mean_absolute_error(labels, preds)
@@ -188,6 +193,7 @@ def compute_metrics(preds: np.ndarray, labels: np.ndarray) -> dict:
 # ---------------------------------------------------------------------------
 # Main training entrypoint
 # ---------------------------------------------------------------------------
+
 
 def train(cfg: dict):
     device = cfg.get("device", "cpu")
@@ -201,8 +207,8 @@ def train(cfg: dict):
 
     # ---- Model ----
     chemprop_cfg = cfg["chemprop"]
-    morgan_cfg   = cfg["morgan"]
-    ffn_cfg      = cfg["ffn"]
+    morgan_cfg = cfg["morgan"]
+    ffn_cfg = cfg["ffn"]
 
     model = ConcatFFN(
         chemprop_hidden_size=chemprop_cfg["hidden_size"],
@@ -214,11 +220,22 @@ def train(cfg: dict):
         output_dim=ffn_cfg["output_dim"],
     ).to(device)
 
+    # Optional: torch.compile for PyTorch 2.0+ kernel fusion
+    if cfg.get("compile", False) and hasattr(torch, "compile"):
+        print("Compiling model with torch.compile()...")
+        model = torch.compile(model)
+
     print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     # ---- Optimizer & loss ----
     optimizer = optim.Adam(model.parameters(), lr=cfg["lr"])
     criterion = nn.MSELoss()
+
+    # ---- AMP setup ----
+    use_amp = device.startswith("cuda") and cfg.get("use_amp", True)
+    scaler = GradScaler("cuda") if use_amp else None
+    if use_amp:
+        print("AMP (mixed precision) enabled for faster training")
 
     # ---- Training loop ----
     best_val_loss = float("inf")
@@ -226,8 +243,10 @@ def train(cfg: dict):
     train_losses, val_losses = [], []
 
     for epoch in range(cfg["epochs"]):
-        train_loss = train_one_epoch(model, loaders["train"], criterion, optimizer, device)
-        val_loss, val_preds, val_labels = evaluate(model, loaders["val"], criterion, device)
+        train_loss = train_one_epoch(
+            model, loaders["train"], criterion, optimizer, device, scaler, use_amp
+        )
+        val_loss, _, _ = evaluate(model, loaders["val"], criterion, device, use_amp)
 
         train_losses.append(train_loss)
         val_losses.append(val_loss)
@@ -236,13 +255,17 @@ def train(cfg: dict):
             best_val_loss = val_loss
             best_model = deepcopy(model)
 
-        print(f"Epoch {epoch:<3} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}")
+        print(
+            f"Epoch {epoch:<3} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}"
+        )
 
     print(f"\nBest Val Loss: {best_val_loss:.4f}")
 
     # ---- Test evaluation ----
     model = best_model
-    _, test_preds, test_labels = evaluate(model, loaders["test"], criterion, device)
+    _, test_preds, test_labels = evaluate(
+        model, loaders["test"], criterion, device, use_amp
+    )
     metrics = compute_metrics(test_preds, test_labels)
     print("\n=== Test Metrics ===")
     for k, v in metrics.items():
@@ -253,7 +276,7 @@ def train(cfg: dict):
     os.makedirs(ckpt_dir, exist_ok=True)
     ckpt_path = os.path.join(ckpt_dir, "chemff_model.pth")
     torch.save(model.state_dict(), ckpt_path)
-    print(f"\nCheckpoint saved → {ckpt_path}")
+    print(f"\nCheckpoint saved -> {ckpt_path}")
 
     return metrics, train_losses, val_losses
 

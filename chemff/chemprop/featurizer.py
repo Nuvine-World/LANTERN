@@ -1,22 +1,3 @@
-# chemff/chemprop/featurizer.py
-#
-# BLUEPRINT — Molecular Graph Featurizer for Chemprop D-MPNN
-# =============================================================
-# Purpose:
-#   Convert a SMILES string into the atom-feature matrix and bond-feature
-#   matrix (plus adjacency structure) required by the D-MPNN encoder.
-#
-# Paper reference (LANTERN_EXT):
-#   The D-MPNN uses the same atom/bond featurization as the original
-#   chemprop paper (Yang et al., 2019):
-#     - Atom features  : 72 dimensions  (one-hot element, degree, charge, etc.)
-#     - Bond features  : 14 dimensions  (bond type, ring membership, etc.)
-#
-# Dependencies:
-#   pip install chemprop          # OR implement from scratch with RDKit
-#   conda install -c conda-forge rdkit
-# =============================================================
-
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Tuple
@@ -33,26 +14,26 @@ RDLogger.DisableLog("rdApp.*")
 # ---------------------------------------------------------------------------
 ATOM_FEATURES = {
     # (feature_name): list of possible values for one-hot encoding
-    "atomic_num":       list(range(1, 119)) + ["other"],  # 119 dims
-    "degree":           [0, 1, 2, 3, 4, 5],               # 6 dims
-    "formal_charge":    [-1, -2, 1, 2, 0],                 # 5 dims
-    "chiral_tag":       [0, 1, 2, 3],                      # 4 dims
-    "num_Hs":           [0, 1, 2, 3, 4],                   # 5 dims
+    "atomic_num": list(range(1, 119)) + ["other"],  # 119 dims
+    "degree": [0, 1, 2, 3, 4, 5],  # 6 dims
+    "formal_charge": [-1, -2, 1, 2, 0],  # 5 dims
+    "chiral_tag": [0, 1, 2, 3],  # 4 dims
+    "num_Hs": [0, 1, 2, 3, 4],  # 5 dims
     "hybridization": [
         Chem.rdchem.HybridizationType.SP,
         Chem.rdchem.HybridizationType.SP2,
         Chem.rdchem.HybridizationType.SP3,
         Chem.rdchem.HybridizationType.SP3D,
         Chem.rdchem.HybridizationType.SP3D2,
-    ],                                                      # 5 dims
+    ],  # 5 dims
     # "is_aromatic" and "mass" are scalar, appended after one-hots
 }
 # Total atom feature dim = 119+6+5+4+5+5 + 2 (is_aromatic + mass_scaled) = 146
 # Chemprop default: atom_fdim = 133  (uses slightly different bucketing)
-ATOM_FDIM = 133   # match chemprop library default
+ATOM_FDIM = 133  # match chemprop library default
 
 # Bond feature dimensions
-BOND_FDIM = 14    # match chemprop library default
+BOND_FDIM = 14  # match chemprop library default
 
 
 def one_hot_encoding(value, choices: list) -> List[int]:
@@ -80,14 +61,35 @@ def atom_features(atom) -> List[float]:
       - mass (scaled)   : scalar (/ 100)                    →    1 dim
     Total: 101+6+1+5+1+4+1+1 = 120   (pad to 133 for library compat.)
     """
-    # TODO: implement full feature vector to match chemprop library exactly.
-    # Below is a simplified placeholder — replace with chemprop's atom_features()
-    # from chemprop.features import atom_features as chemprop_atom_features
-    raise NotImplementedError(
-        "atom_features() must be implemented or imported from the chemprop library. "
-        "Install chemprop (`pip install chemprop`) and call:\n"
-        "  from chemprop.features import atom_features"
+    features = []
+    # Atomic number: one-hot over [1..100] + unknown = 101 dims
+    features += one_hot_encoding(atom.GetAtomicNum(), list(range(1, 101)))
+    # Degree: one-hot over [0..5] + unknown = 7 dims
+    features += one_hot_encoding(atom.GetTotalDegree(), [0, 1, 2, 3, 4, 5])
+    # Formal charge: scalar = 1 dim
+    features += [float(atom.GetFormalCharge())]
+    # Number of Hs: one-hot over [0..4] + unknown = 6 dims
+    features += one_hot_encoding(atom.GetTotalNumHs(), [0, 1, 2, 3, 4])
+    # Number of radical electrons: scalar = 1 dim
+    features += [float(atom.GetNumRadicalElectrons())]
+    # Hybridization: one-hot over 5 types + unknown = 6 dims
+    features += one_hot_encoding(
+        atom.GetHybridization(),
+        [
+            Chem.rdchem.HybridizationType.SP,
+            Chem.rdchem.HybridizationType.SP2,
+            Chem.rdchem.HybridizationType.SP3,
+            Chem.rdchem.HybridizationType.SP3D,
+            Chem.rdchem.HybridizationType.SP3D2,
+        ],
     )
+    # Is aromatic: scalar = 1 dim
+    features += [float(atom.GetIsAromatic())]
+    # Scaled mass: scalar = 1 dim
+    features += [atom.GetMass() / 100.0]
+    # Pad to ATOM_FDIM (133) for chemprop library compatibility
+    features += [0.0] * (ATOM_FDIM - len(features))
+    return features
 
 
 def bond_features(bond) -> List[float]:
@@ -104,10 +106,34 @@ def bond_features(bond) -> List[float]:
                                    STEREOE, STEREOCIS, STEREOTRANS)   → 6 dims
     Total: 4+1+1+6 = 12  (pad to 14 for library compat.)
     """
-    # TODO: implement or import from chemprop
-    raise NotImplementedError(
-        "bond_features() must be implemented or imported from the chemprop library."
+    features = []
+    # Bond type: one-hot over 4 types + unknown = 5 dims
+    features += one_hot_encoding(
+        bond.GetBondType(),
+        [
+            Chem.rdchem.BondType.SINGLE,
+            Chem.rdchem.BondType.DOUBLE,
+            Chem.rdchem.BondType.TRIPLE,
+            Chem.rdchem.BondType.AROMATIC,
+        ],
     )
+    # Is conjugated: scalar = 1 dim
+    features += [float(bond.GetIsConjugated())]
+    # Is in ring: scalar = 1 dim
+    features += [float(bond.IsInRing())]
+    # Stereo: one-hot over 6 types + unknown = 7 dims
+    features += one_hot_encoding(
+        bond.GetStereo(),
+        [
+            Chem.rdchem.BondStereo.STEREONONE,
+            Chem.rdchem.BondStereo.STEREOANY,
+            Chem.rdchem.BondStereo.STEREOZ,
+            Chem.rdchem.BondStereo.STEREOE,
+            Chem.rdchem.BondStereo.STEREOCIS,
+            Chem.rdchem.BondStereo.STEREOTRANS,
+        ],
+    )
+    return features
 
 
 @dataclass
@@ -133,10 +159,13 @@ class MolGraph:
     b2revb : List[int]
         b2revb[b] = index of the reverse directed bond of b.
     """
+
     n_atoms: int = 0
     n_bonds: int = 0
     f_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, ATOM_FDIM)))
-    f_bonds: np.ndarray = field(default_factory=lambda: np.zeros((0, ATOM_FDIM + BOND_FDIM)))
+    f_bonds: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, ATOM_FDIM + BOND_FDIM))
+    )
     a2b: List[List[int]] = field(default_factory=list)
     b2a: List[int] = field(default_factory=list)
     b2revb: List[int] = field(default_factory=list)
@@ -170,26 +199,35 @@ class MolecularGraphFeaturizer:
         graph.n_atoms = mol.GetNumAtoms()
 
         # ---- Atom features ----
-        # TODO: replace with real atom_features() call once implemented
-        # f_atoms = [atom_features(a) for a in mol.GetAtoms()]
-        # graph.f_atoms = np.array(f_atoms, dtype=np.float32)
+        f_atoms_list = [atom_features(a) for a in mol.GetAtoms()]
+        graph.f_atoms = np.array(f_atoms_list, dtype=np.float32)
 
         # ---- Bond features & adjacency ----
         graph.a2b = [[] for _ in range(graph.n_atoms)]
+        f_bonds_list = []
 
         for bond in mol.GetBonds():
             a1 = bond.GetBeginAtomIdx()
             a2 = bond.GetEndAtomIdx()
-            # TODO: replace with real bond_features() call
-            # bf = bond_features(bond)
+            bf = bond_features(bond)
             # Each undirected bond becomes two directed bonds
-            b1 = graph.n_bonds      # a1 → a2
+            # Chemprop convention: f_bonds[b] = [f_atoms[source] || bond_feats]
+            b1_features = f_atoms_list[a1] + bf  # directed bond a1 → a2
+            b2_features = f_atoms_list[a2] + bf  # directed bond a2 → a1
+
+            b1 = graph.n_bonds  # a1 → a2
             b2 = graph.n_bonds + 1  # a2 → a1
             graph.a2b[a2].append(b1)
             graph.a2b[a1].append(b2)
             graph.b2a.extend([a1, a2])
             graph.b2revb.extend([b2, b1])
+            f_bonds_list.extend([b1_features, b2_features])
             graph.n_bonds += 2
+
+        if f_bonds_list:
+            graph.f_bonds = np.array(f_bonds_list, dtype=np.float32)
+        else:
+            graph.f_bonds = np.zeros((0, ATOM_FDIM + BOND_FDIM), dtype=np.float32)
 
         return graph
 
